@@ -19,6 +19,19 @@ interface UseRealtimeOrdersReturn {
   handleStatusUpdate: (orderId: string, newStatus: string) => void
 }
 
+// Driver-related statuses - orders with these statuses should be treated as "completed" from store's perspective
+const DRIVER_STATUSES = ["driver_assigned", "assigned", "searching", "picked_up", "delivered", "completed"]
+
+// Helper to check if an order is in a "completed" state from the store's perspective
+const isCompletedForStore = (status: string): boolean => {
+  return status === "ready_for_pickup" || DRIVER_STATUSES.includes(status)
+}
+
+// Helper to check if an order should be visible to the store (not rejected)
+const isVisibleToStore = (status: string): boolean => {
+  return status !== "rejected"
+}
+
 export function useRealtimeOrders(storeId: string | null): UseRealtimeOrdersReturn {
   const [pendingOrders, setPendingOrders] = useState<FirestoreOrder[]>([])
   const [acceptedOrders, setAcceptedOrders] = useState<FirestoreOrder[]>([])
@@ -51,7 +64,8 @@ export function useRealtimeOrders(storeId: string | null): UseRealtimeOrdersRetu
     })
   }, [])
 
-  // Filter past orders (last 14 days, status = ready_for_pickup/completed)
+  // Filter past orders (last 14 days, completed from store's perspective)
+  // Includes ready_for_pickup and all driver-related statuses
   const getPastOrders = useCallback((orders: FirestoreOrder[]): FirestoreOrder[] => {
     const fourteenDaysAgo = new Date()
     fourteenDaysAgo.setDate(fourteenDaysAgo.getDate() - 14)
@@ -63,7 +77,8 @@ export function useRealtimeOrders(storeId: string | null): UseRealtimeOrdersRetu
     return orders.filter(order => {
       const orderDate = new Date(order.createdAt)
       orderDate.setHours(0, 0, 0, 0)
-      const isCompleted = order.status === "ready_for_pickup" || order.status === "rejected"
+      // Completed from store perspective = ready_for_pickup OR any driver status
+      const isCompleted = isCompletedForStore(order.status)
       const isWithin14Days = orderDate >= fourteenDaysAgo && orderDate < today
       return isCompleted && isWithin14Days
     })
@@ -110,12 +125,14 @@ export function useRealtimeOrders(storeId: string | null): UseRealtimeOrdersRetu
     setIsLoading(true)
     setError(null)
 
-    // Query for ALL orders (pending, accepted, ready_for_pickup) - NOT rejected
-    // This ensures dashboard can show all orders and calculate correct totals
+    // Query for ALL orders including driver-related statuses
+    // Store is responsible for: pending, accepted, ready_for_pickup
+    // Driver statuses (driver_assigned, searching, picked_up, delivered, completed) 
+    // should NOT cause orders to disappear - they remain visible as "completed" from store perspective
+    // We query without status filter and handle filtering in the client
     const ordersQuery = query(
       collection(db, "orders"),
       where("storeId", "==", storeId),
-      where("status", "in", ["pending", "accepted", "ready_for_pickup"]),
       orderBy("createdAt", "desc")
     )
 
@@ -140,15 +157,20 @@ export function useRealtimeOrders(storeId: string | null): UseRealtimeOrdersRetu
           }
         })
 
-        const pending = orders.filter(o => o.status === "pending")
-        const accepted = orders.filter(o => o.status === "accepted")
-        const completed = orders.filter(o => o.status === "ready_for_pickup")
+        // Filter out rejected orders for store visibility
+        const visibleOrders = orders.filter(o => isVisibleToStore(o.status))
         
-        // Update state
+        const pending = visibleOrders.filter(o => o.status === "pending")
+        const accepted = visibleOrders.filter(o => o.status === "accepted")
+        // Completed includes ready_for_pickup AND all driver-related statuses
+        // This ensures orders don't disappear when status changes to driver_assigned, etc.
+        const completed = visibleOrders.filter(o => isCompletedForStore(o.status))
+        
+        // Update state - allOrders only includes visible orders (not rejected)
         setPendingOrders(pending)
         setAcceptedOrders(accepted)
         setCompletedOrders(completed)
-        setAllOrders(orders)
+        setAllOrders(visibleOrders)
         setIsLoading(false)
       },
       (err) => {

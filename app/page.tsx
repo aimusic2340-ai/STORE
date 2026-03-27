@@ -417,6 +417,7 @@ export default function MerchantApp() {
             <DashboardPage
               data={storeData}
               realtimeOrders={allOrders}
+              storeId={currentUserId}
               onToggleStatus={handleToggleStatus}
               onNavigate={handleNavigate}
             />

@@ -1,6 +1,22 @@
 "use client"
 
+import { useState, useEffect } from "react"
+import { doc, onSnapshot } from "firebase/firestore"
+import { db } from "@/lib/firebase"
 import { Star, TrendingUp } from "lucide-react"
+
+// Driver-related statuses - orders with these statuses should be treated as "completed" from store's perspective
+const DRIVER_STATUSES = ["driver_assigned", "assigned", "searching", "picked_up", "delivered", "completed"]
+
+// Helper to check if an order is in a "completed" state from the store's perspective
+const isCompletedForStore = (status: string): boolean => {
+  return status === "ready_for_pickup" || DRIVER_STATUSES.includes(status)
+}
+
+// Helper to check if an order is revenue-generating (accepted or completed)
+const isRevenueGenerating = (status: string): boolean => {
+  return status === "accepted" || isCompletedForStore(status)
+}
 import { WaterDroplets } from "@/components/water-droplets"
 import type { StoreData } from "@/lib/store-data"
 import type { FirestoreOrder } from "@/components/order-popup-panel"
@@ -8,6 +24,7 @@ import type { FirestoreOrder } from "@/components/order-popup-panel"
 interface DashboardPageProps {
   data: StoreData & { storeInfo?: { logo?: string } }
   realtimeOrders: FirestoreOrder[]
+  storeId: string | null
   onToggleStatus: () => void
   onNavigate: (page: string) => void
 }
@@ -15,41 +32,72 @@ interface DashboardPageProps {
 export function DashboardPage({ 
   data, 
   realtimeOrders, 
+  storeId,
   onToggleStatus, 
   onNavigate 
 }: DashboardPageProps) {
   const logoUrl = data.storeInfo?.logo
+  
+  // Real-time rating state from Firestore store document
+  const [rating, setRating] = useState<number>(data.customerRating || 0)
+  const [reviewCount, setReviewCount] = useState<number>(data.totalReviews || 0)
+  
+  // Listen to store document for real-time rating updates
+  useEffect(() => {
+    if (!storeId) return
+    
+    const storeDocRef = doc(db, "stores", storeId)
+    const unsubscribe = onSnapshot(
+      storeDocRef,
+      (docSnapshot) => {
+        if (docSnapshot.exists()) {
+          const storeData = docSnapshot.data()
+          if (typeof storeData.rating === "number") {
+            setRating(storeData.rating)
+          }
+          if (typeof storeData.reviewCount === "number") {
+            setReviewCount(storeData.reviewCount)
+          }
+        }
+      },
+      (error) => {
+        console.error("Error listening to store rating:", error)
+      }
+    )
+    
+    return () => unsubscribe()
+  }, [storeId])
 
   // Calculate today's metrics from real-time orders
-  // Orders Today = ALL orders for today (pending + accepted + completed)
+  // Orders Today = ALL orders for today (pending + accepted + completed including driver statuses)
   // Does NOT include rejected orders
+  // Driver statuses (driver_assigned, searching, etc.) should NOT decrease the count
   const today = new Date()
   today.setHours(0, 0, 0, 0)
   
   const todayOrders = realtimeOrders.filter(order => {
     const orderDate = new Date(order.createdAt)
     orderDate.setHours(0, 0, 0, 0)
-    // Include pending, accepted, ready_for_pickup - NOT rejected
+    // Include all statuses except rejected - driver statuses are still visible
     return orderDate.getTime() === today.getTime() && order.status !== "rejected"
   })
 
   // Orders Today count - all non-rejected orders for today
   const ordersToday = todayOrders.length
   
-  // Completed orders count (ready_for_pickup status) for today
-  const todayCompletedOrders = todayOrders.filter(o => o.status === "ready_for_pickup").length
+  // Completed orders count (ready_for_pickup OR any driver status) for today
+  // Driver statuses like driver_assigned, delivered, etc. are all "completed" from store perspective
+  const todayCompletedOrders = todayOrders.filter(o => isCompletedForStore(o.status)).length
   
   // Pending orders count for today
   const todayPendingOrders = todayOrders.filter(o => o.status === "pending").length
 
   // Today's revenue - captured when order is accepted, persists through completion
-  // This uses the capturedRevenue prop from the hook which tracks accepted + completed orders
-  const todayRevenueOrders = todayOrders.filter(o => 
-    o.status === "accepted" || o.status === "ready_for_pickup"
-  )
+  // Includes accepted + ready_for_pickup + all driver statuses (order still counts for revenue)
+  const todayRevenueOrders = todayOrders.filter(o => isRevenueGenerating(o.status))
   const revenueToday = todayRevenueOrders.reduce((sum, o) => sum + o.total, 0)
 
-  // Calculate weekly revenue (last 7 days) - same logic
+  // Calculate weekly revenue (last 7 days) - includes all revenue-generating statuses
   const sevenDaysAgo = new Date()
   sevenDaysAgo.setDate(sevenDaysAgo.getDate() - 7)
   sevenDaysAgo.setHours(0, 0, 0, 0)
@@ -57,7 +105,7 @@ export function DashboardPage({
   const weeklyRevenue = realtimeOrders
     .filter(o => {
       const orderDate = new Date(o.createdAt)
-      return orderDate >= sevenDaysAgo && (o.status === "ready_for_pickup" || o.status === "accepted")
+      return orderDate >= sevenDaysAgo && isRevenueGenerating(o.status)
     })
     .reduce((sum, o) => sum + o.total, 0)
 
@@ -74,9 +122,9 @@ export function DashboardPage({
     return date.toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit", hour12: false })
   }
 
-  // Map status for display
+  // Map status for display - driver statuses all show as "completed" for the store
   const getDisplayStatus = (status: string): "pending" | "accepted" | "completed" => {
-    if (status === "ready_for_pickup") return "completed"
+    if (isCompletedForStore(status)) return "completed"
     if (status === "accepted") return "accepted"
     return "pending"
   }
@@ -213,10 +261,14 @@ export function DashboardPage({
           >
             <p className="text-xs text-white/80">Customer Rating</p>
             <div className="flex items-center gap-1 mt-1">
-              <span className="text-2xl font-bold text-white">{data.customerRating || 0}</span>
-              <Star className="w-5 h-5 fill-[#eab308] text-[#eab308]" />
+              <span className="text-2xl font-bold text-white">{rating.toFixed(1)}</span>
+              <div className="flex">
+                <RatingStars rating={rating} />
+              </div>
             </div>
-            <p className="text-[10px] text-white/60 mt-0.5">{data.totalReviews || 0} Reviews</p>
+            <p className="text-[10px] text-white/60 mt-0.5">
+              {reviewCount} {reviewCount === 1 ? "Review" : "Reviews"}
+            </p>
           </div>
         </div>
 
@@ -312,4 +364,32 @@ function StatusBadge({ status }: { status: string }) {
       {c.label}
     </span>
   )
+}
+
+// Rating stars component that shows filled/partial/empty stars based on rating
+function RatingStars({ rating }: { rating: number }) {
+  const stars = []
+  const fullStars = Math.floor(rating)
+  const hasPartialStar = rating % 1 >= 0.25 // Show partial if >= 0.25
+  
+  for (let i = 0; i < 5; i++) {
+    if (i < fullStars) {
+      // Full star
+      stars.push(
+        <Star key={i} className="w-4 h-4 fill-[#eab308] text-[#eab308]" />
+      )
+    } else if (i === fullStars && hasPartialStar) {
+      // Partial star - show as filled if close enough, otherwise empty
+      stars.push(
+        <Star key={i} className="w-4 h-4 fill-[#eab308]/50 text-[#eab308]" />
+      )
+    } else {
+      // Empty star
+      stars.push(
+        <Star key={i} className="w-4 h-4 fill-transparent text-[#eab308]/50" />
+      )
+    }
+  }
+  
+  return <>{stars}</>
 }

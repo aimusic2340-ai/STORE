@@ -6,6 +6,14 @@ import { collection, query, where, onSnapshot, orderBy, Timestamp } from "fireba
 import { db } from "@/lib/firebase"
 import type { FirestoreOrder } from "@/components/order-popup-panel"
 
+// Driver-related statuses - orders with these statuses should be treated as "completed" from store's perspective
+const DRIVER_STATUSES = ["driver_assigned", "assigned", "searching", "picked_up", "delivered", "completed"]
+
+// Helper to check if an order is in a "completed" state from the store's perspective
+const isCompletedForStore = (status: string): boolean => {
+  return status === "ready_for_pickup" || DRIVER_STATUSES.includes(status)
+}
+
 interface OrdersPageProps {
   storeId: string | null
   realtimeOrders: FirestoreOrder[]
@@ -66,16 +74,18 @@ export function OrdersPage({ storeId, realtimeOrders }: OrdersPageProps) {
     return () => unsubscribe()
   }, [storeId])
 
-  // Filter today's orders
+  // Filter today's orders - exclude rejected orders
+  // Driver statuses should NOT cause orders to disappear from today's list
   const todayOrders = allOrders.filter(order => {
     const today = new Date()
     today.setHours(0, 0, 0, 0)
     const orderDate = new Date(order.createdAt)
     orderDate.setHours(0, 0, 0, 0)
-    return orderDate.getTime() === today.getTime()
+    return orderDate.getTime() === today.getTime() && order.status !== "rejected"
   })
 
-  // Filter past orders (completed/ready_for_pickup within last 14 days)
+  // Filter past orders (completed from store perspective within last 14 days)
+  // Includes ready_for_pickup AND all driver statuses
   const pastOrders = allOrders.filter(order => {
     const fourteenDaysAgo = new Date()
     fourteenDaysAgo.setDate(fourteenDaysAgo.getDate() - 14)
@@ -87,7 +97,8 @@ export function OrdersPage({ storeId, realtimeOrders }: OrdersPageProps) {
     const orderDate = new Date(order.createdAt)
     orderDate.setHours(0, 0, 0, 0)
     
-    const isCompleted = order.status === "ready_for_pickup"
+    // Completed from store perspective = ready_for_pickup OR any driver status
+    const isCompleted = isCompletedForStore(order.status)
     const isWithin14Days = orderDate >= fourteenDaysAgo && orderDate < today
     return isCompleted && isWithin14Days
   })
@@ -104,9 +115,9 @@ export function OrdersPage({ storeId, realtimeOrders }: OrdersPageProps) {
     return date.toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit", hour12: false })
   }
 
-  // Map status for display
+  // Map status for display - driver statuses all show as "completed" for the store
   const getDisplayStatus = (status: string): "pending" | "accepted" | "completed" => {
-    if (status === "ready_for_pickup") return "completed"
+    if (isCompletedForStore(status)) return "completed"
     if (status === "accepted") return "accepted"
     return "pending"
   }
